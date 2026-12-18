@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MyLS Content Dumper
 // @namespace    myls-dumper
-// @version      1.1
-// @description  Recursively walks a Brightspace/D2L Content module tree and downloads every file-backed topic into one zip
+// @version      1.2
+// @description  Downloads every file in a Brightspace/D2L course's Content tree into one zip
 // @match        *://*/d2l/le/content/*/Home*
 // @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
 // @grant        none
@@ -14,318 +14,393 @@
   const orgMatch = location.pathname.match(/\/d2l\/le\/content\/(\d+)\//);
   if (!orgMatch) return;
   const ORG = orgMatch[1];
+  const RESERVED_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
+  const MAX_SEGMENT = 100;
+  const RETRY_DELAYS_MS = [2000, 5000];
+  const CONTENT_ROOT = /^\/content\/enforced\/[^/]+\//;
+  const TEXT_ASSET = /\.(html?|css)$/i;
+
+  let stopped = false;
+  let running = false;
+  let sessionExpired = false;
+  const logLines = [];
+
+  function log(msg) {
+    console.log(`[myls-dumper] ${msg}`);
+    logLines.push(msg);
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function sanitize(name, fallback) {
-    const cleaned = name
+    let s = name
       .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
       .replace(/\s+/g, ' ')
       .replace(/^[\s.]+|[\s.]+$/g, '');
-    return cleaned || fallback;
+    if (!s) return fallback;
+    if (RESERVED_NAME.test(s)) s = `_${s}`;
+    if (Array.from(s).length <= MAX_SEGMENT) return s;
+    const dot = s.lastIndexOf('.');
+    const ext = dot > 0 && s.length - dot <= 10 ? s.slice(dot) : '';
+    const stem = Array.from(ext ? s.slice(0, dot) : s);
+    return stem.slice(0, MAX_SEGMENT - ext.length).join('').replace(/[\s.]+$/, '') + ext;
+  }
+
+  function decode(bytes, charset, fatal) {
+    try {
+      return new TextDecoder(charset || 'utf-8', { fatal }).decode(bytes);
+    } catch (err) {
+      return null;
+    }
   }
 
   function filenameFromDisposition(disposition) {
-    const ext = disposition.match(/filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i);
+    const ext = disposition.match(/filename\*\s*=\s*"?([^']*)'[^']*'([^;"\s]+)/i);
     if (ext) {
-      const value = ext[2].trim();
-      try {
-        return decodeURIComponent(value);
-      } catch (err) {
-        return value;
+      const value = ext[2];
+      if (/[^\x00-\x7f]/.test(value)) return value;
+      const bytes = [];
+      for (let i = 0; i < value.length; i++) {
+        const hex = value.slice(i + 1, i + 3);
+        if (value[i] === '%' && /^[0-9a-f]{2}$/i.test(hex)) {
+          bytes.push(parseInt(hex, 16));
+          i += 2;
+        } else {
+          bytes.push(value.charCodeAt(i));
+        }
       }
+      return decode(new Uint8Array(bytes), ext[1].trim()) || value;
     }
-    const plain = disposition.match(/filename\s*=\s*(?:"([^"]*)"|([^;]+))/i);
+    const plain = disposition.match(/filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]+))/i);
     if (!plain) return null;
-    return (plain[1] !== undefined ? plain[1] : plain[2]).trim();
+    const value = plain[1] !== undefined ? plain[1].replace(/\\(.)/g, '$1') : plain[2].trim();
+    // Headers are exposed as Latin-1; servers often send raw UTF-8 bytes here.
+    if (!/[\x80-\xff]/.test(value) || /[^\x00-\xff]/.test(value)) return value;
+    return decode(Uint8Array.from(value, (c) => c.charCodeAt(0)), 'utf-8', true) || value;
   }
 
-  function zipEntryName(rawName, title, topicId) {
-    const base = rawName ? rawName.split(/[\\/]/).pop() : '';
-    return sanitize(base, '') || sanitize(title, topicId);
-  }
+  // Content URLs from the API are unencoded ("/content/enforced/1-x/My File #2.pdf").
+  const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 
-  function uniquePath(dir, filename, topicId, used) {
-    let candidate = `${dir}/${filename}`;
-    if (used.has(candidate)) {
+  // `used` holds lower-cased paths: extraction on Windows/macOS is case-insensitive.
+  function uniquePath(dir, filename, id, used) {
+    let path = `${dir}/${filename}`;
+    if (used.has(path.toLowerCase())) {
       const dot = filename.lastIndexOf('.');
       const stem = dot > 0 ? filename.slice(0, dot) : filename;
       const ext = dot > 0 ? filename.slice(dot) : '';
-      candidate = `${dir}/${stem}-${topicId}${ext}`;
-      let n = 2;
-      while (used.has(candidate)) {
-        candidate = `${dir}/${stem}-${topicId}-${n}${ext}`;
-        n++;
-      }
-      log(`[myls-dumper] topic ${topicId}: ${dir}/${filename} already in zip, renamed to ${candidate}`);
+      path = `${dir}/${stem}-${id}${ext}`;
+      for (let n = 2; used.has(path.toLowerCase()); n++) path = `${dir}/${stem}-${id}-${n}${ext}`;
+      log(`${dir}/${filename} already in zip, renamed to ${path}`);
     }
-    used.add(candidate);
-    return candidate;
+    used.add(path.toLowerCase());
+    return path;
+  }
+
+  function folderName(title, moduleId, siblings) {
+    let folder = sanitize(title, moduleId);
+    if (siblings.has(folder.toLowerCase())) {
+      log(`module ${moduleId}: sibling already named "${folder}", using "${folder}-${moduleId}"`);
+      folder = `${folder}-${moduleId}`;
+    }
+    siblings.add(folder.toLowerCase());
+    return folder;
   }
 
   function triggerDownload(blob, name) {
     const a = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    a.href = url;
+    a.href = URL.createObjectURL(blob);
     a.download = name;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-  }
-
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  const logLines = [];
-
-  function log(...args) {
-    console.log(...args);
-    logLines.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
 
   function saveLog() {
     triggerDownload(new Blob([logLines.join('\n')], { type: 'text/plain' }), `myls-dumper-log-${Date.now()}.txt`);
   }
 
-  function collectModules(ul, pathParts, out) {
-    for (const li of ul.children) {
-      if (li.tagName !== 'LI') continue;
-      const dataKey = li.getAttribute('data-key') || '';
-      const idMatch = dataKey.match(/ModuleCO-(\d+)$/);
-      if (!idMatch) continue;
-
-      const moduleId = idMatch[1];
-      const titleEl = li.querySelector(`#TreeItem${moduleId} > .d2l-textblock:not(.d2l-offscreen)`);
-      const title = titleEl ? titleEl.textContent.trim() : moduleId;
-      const path = [...pathParts, sanitize(title, moduleId)];
-
-      out.push({ moduleId, path });
-
-      const childUl = li.querySelector(':scope > ul.d2l-le-TreeAccordionGroup');
-      if (childUl) collectModules(childUl, path, out);
-    }
-  }
-
-  function findHtmlPayload(obj, seen) {
-    seen = seen || new Set();
-    if (typeof obj === 'string') {
-      return obj.includes('d2l-datalist-item') || obj.includes('/viewContent/') ? obj : null;
-    }
-    if (obj && typeof obj === 'object') {
-      if (seen.has(obj)) return null;
-      seen.add(obj);
-      for (const key of Object.keys(obj)) {
-        const found = findHtmlPayload(obj[key], seen);
-        if (found) return found;
+  async function fetchWithRetry(url, options = {}) {
+    for (let attempt = 0; ; attempt++) {
+      let res;
+      let error;
+      try {
+        res = await fetch(url, { credentials: 'same-origin', ...options });
+      } catch (err) {
+        error = err;
       }
+      const retryable = error || res.status === 429 || res.status >= 500;
+      if (!retryable || attempt >= RETRY_DELAYS_MS.length || stopped) {
+        if (error) throw error;
+        if (res.redirected && /\/d2l\/(login|logout)/i.test(new URL(res.url).pathname)) {
+          if (!stopped) log(`${url} redirected to the login page; session expired, stopping`);
+          stopped = sessionExpired = true;
+          throw new Error('session expired');
+        }
+        return res;
+      }
+      log(`${url}: ${error || `status ${res.status}`}, retrying in ${RETRY_DELAYS_MS[attempt] / 1000}s`);
+      await sleep(RETRY_DELAYS_MS[attempt]);
     }
-    return null;
   }
 
-  async function fetchTopics(moduleId, stats) {
-    let res;
+  async function fetchOk(url, options) {
+    const res = await fetchWithRetry(url, options);
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    return res;
+  }
+
+  const parseD2lJson = (text) => JSON.parse(text.replace(/^while\(1\);/, ''));
+
+  async function listModulesFromApi(stats) {
+    let toc;
     try {
-      res = await fetch(`/d2l/le/content/${ORG}/ModuleDetailsPartial?mId=${moduleId}&writeHistoryEntry=0`, {
-        credentials: 'same-origin',
+      const versions = await (await fetchOk('/d2l/api/versions/')).json();
+      const le = versions.find((v) => v.ProductCode === 'le');
+      if (!le) throw new Error('no "le" API version');
+      toc = await (await fetchOk(`/d2l/api/le/${le.LatestVersion}/${ORG}/content/toc`)).json();
+    } catch (err) {
+      log(`content API unavailable (${err})`);
+      return null;
+    }
+    const modules = [];
+    const walk = (apiModules, parent) => {
+      const siblings = new Set();
+      for (const m of apiModules || []) {
+        const moduleId = String(m.ModuleId);
+        const path = [...parent, folderName(m.Title || '', moduleId, siblings)];
+        const topics = [];
+        for (const t of m.Topics || []) {
+          if (t.TypeIdentifier !== 'File') stats.notFileBacked++;
+          else if (t.IsBroken) stats.broken++;
+          else topics.push({ topicId: String(t.TopicId), title: (t.Title || '').trim(), url: t.Url?.startsWith('/') ? t.Url : null });
+        }
+        modules.push({ moduleId, path, topics });
+        walk(m.Modules, path);
+      }
+    };
+    walk(toc.Modules, []);
+    log(`content API: ${modules.length} modules`);
+    return modules;
+  }
+
+  function collectTreeModules(ul, parent, out) {
+    const siblings = new Set();
+    for (const li of ul.children) {
+      const id = (li.getAttribute('data-key') || '').match(/ModuleCO-(\d+)$/)?.[1];
+      if (li.tagName !== 'LI' || !id) continue;
+      const title = li.querySelector(`#TreeItem${id} > .d2l-textblock:not(.d2l-offscreen)`)?.textContent.trim();
+      const path = [...parent, folderName(title || id, id, siblings)];
+      out.push({ moduleId: id, path, topics: [] });
+      const childUl = li.querySelector(':scope > ul.d2l-le-TreeAccordionGroup');
+      if (childUl) collectTreeModules(childUl, path, out);
+    }
+  }
+
+  async function fetchTreeTopics(moduleId, stats) {
+    let doc;
+    try {
+      const res = await fetchOk(`/d2l/le/content/${ORG}/ModuleDetailsPartial?mId=${moduleId}&writeHistoryEntry=0`, {
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
       });
+      const raw = await res.text();
+      const html = raw.startsWith('while(1);') ? parseD2lJson(raw).Payload?.Html || '' : raw;
+      doc = new DOMParser().parseFromString(html, 'text/html');
     } catch (err) {
-      log(`[myls-dumper] module ${moduleId}: ModuleDetailsPartial request failed (${err}), skipping`);
+      log(`module ${moduleId}: listing failed (${err}), skipping`);
       stats.failedModules++;
       return [];
     }
-    if (!res.ok) {
-      log(`[myls-dumper] module ${moduleId}: ModuleDetailsPartial returned ${res.status}, skipping`);
-      stats.failedModules++;
-      return [];
-    }
-
-    let raw;
-    try {
-      raw = await res.text();
-    } catch (err) {
-      log(`[myls-dumper] module ${moduleId}: failed to read ModuleDetailsPartial body (${err}), skipping`);
-      stats.failedModules++;
-      return [];
-    }
-    let html = raw;
-    if (raw.startsWith('while(1);')) {
-      try {
-        const parsed = JSON.parse(raw.slice('while(1);'.length));
-        html = findHtmlPayload(parsed) || '';
-      } catch (err) {
-        log(`[myls-dumper] module ${moduleId}: failed to parse JSON envelope (${err})`);
-        stats.failedModules++;
-        return [];
-      }
-    }
-
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-
-    const topics = [];
-    doc.querySelectorAll('a.d2l-link[href*="/viewContent/"]').forEach((a) => {
-      const href = a.getAttribute('href');
-      const m = href.match(/viewContent\/(\d+)\/View/);
-      if (m) {
-        topics.push({ topicId: m[1], title: a.textContent.trim() });
-      } else {
-        log(`[myls-dumper] module ${moduleId}: unrecognised topic link ${href}, skipping`);
-      }
-    });
-
-    const loadMore = doc.querySelector('.d2l-loadmore-pager:not(.d2l-hidden)');
-    if (loadMore) {
-      log(`[myls-dumper] module ${moduleId} has a "Load More" pager; some topics may be missing`);
+    if (doc.querySelector('.d2l-loadmore-pager:not(.d2l-hidden)')) {
+      log(`module ${moduleId} has a "Load More" pager; some topics may be missing`);
       stats.pagedModules++;
     }
-
-    return topics;
+    return [...doc.querySelectorAll('a.d2l-link[href*="/viewContent/"]')]
+      .map((a) => ({ topicId: a.getAttribute('href').match(/viewContent\/(\d+)\/View/)?.[1], title: a.textContent.trim(), url: null }))
+      .filter((t) => t.topicId);
   }
 
-  async function downloadTopic(topicId, path, title, stats, zip, usedPaths) {
-    let info;
+  async function listModulesFromPage(stats) {
+    const tree = document.getElementById('D2L_LE_Content_TreeBrowser');
+    if (!tree) {
+      log('content tree not found on this page');
+      return [];
+    }
+    const modules = [];
+    collectTreeModules(tree, [], modules);
+    log(`page tree: ${modules.length} modules`);
+    for (const mod of modules) {
+      if (stopped) break;
+      mod.topics = await fetchTreeTopics(mod.moduleId, stats);
+      log(`${mod.path.join(' > ')}: ${mod.topics.length} topics`);
+      await sleep(300);
+    }
+    return modules;
+  }
+
+  // Page/stylesheet dependencies only; following <a href> would crawl other pages.
+  function assetRefs(path, text) {
+    const pattern = /\.css$/i.test(path)
+      ? /url\(\s*["']?([^"')]+)/gi
+      : /\bsrc\s*=\s*["']([^"']+)|\bhref\s*=\s*["']([^"']+\.css)(?:[?#][^"']*)?["']/gi;
+    return [...text.matchAll(pattern)]
+      .map((m) => (m[1] || m[2]).trim())
+      .filter((ref) => ref && !/^([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref));
+  }
+
+  // Packageable topics (HTML pages, some videos) download as a zip of the file plus the course
+  // files it references, relative to the course content root. D2L's packager misses some
+  // references, so those are fetched from the content folder when the topic URL is known.
+  async function addPackage(blob, dir, { topicId, url }, ctx) {
+    const pkg = await JSZip.loadAsync(blob);
+    const counts = { added: 0, shared: 0 };
+    const seen = new Set();
+    const texts = [];
+    const zipDir = (parts) => [dir, ...parts.map((p) => sanitize(p, '_'))].join('/');
+
+    const store = (relPath, data) => {
+      seen.add(relPath.toLowerCase());
+      const parts = relPath.split('/');
+      const name = sanitize(parts.pop(), topicId);
+      const entryDir = zipDir(parts);
+      if (ctx.packageSizes.get(`${entryDir}/${name}`.toLowerCase()) === data.length) {
+        counts.shared++;
+      } else {
+        const zipPath = uniquePath(entryDir, name, topicId, ctx.usedPaths);
+        ctx.packageSizes.set(zipPath.toLowerCase(), data.length);
+        ctx.zip.file(zipPath, data);
+        counts.added++;
+      }
+      if (TEXT_ASSET.test(relPath)) texts.push({ relPath, text: new TextDecoder().decode(data) });
+    };
+
+    for (const entry of Object.values(pkg.files)) {
+      const relPath = entry.name.split('/').filter((p) => p && p !== '.' && p !== '..').join('/');
+      if (!entry.dir && relPath) store(relPath, await entry.async('uint8array'));
+    }
+
+    const root = url?.match(CONTENT_ROOT);
+    if (!root) return counts;
+    const rootUrl = new URL(encodePath(root[0]), location.origin);
+    while (texts.length && !stopped) {
+      const { relPath, text } = texts.shift();
+      for (const ref of assetRefs(relPath, text)) {
+        let target;
+        let assetPath;
+        try {
+          target = new URL(ref.split(/[?#]/)[0], new URL(encodePath(relPath), rootUrl));
+          assetPath = decodeURIComponent(target.pathname.slice(rootUrl.pathname.length));
+        } catch (err) {
+          continue;
+        }
+        if (target.origin !== location.origin || !target.pathname.startsWith(rootUrl.pathname) || !assetPath) continue;
+        const key = assetPath.toLowerCase();
+        if (seen.has(key) || ctx.packageSizes.has(zipDir(assetPath.split('/')).toLowerCase())) continue;
+        if (ctx.missingAssets.has(target.pathname)) continue;
+        seen.add(key);
+        try {
+          store(assetPath, new Uint8Array(await (await fetchOk(target.pathname)).arrayBuffer()));
+        } catch (err) {
+          ctx.missingAssets.add(target.pathname);
+        }
+      }
+    }
+    return counts;
+  }
+
+  async function downloadTopic(topic, path, ctx) {
+    const { topicId, title, url } = topic;
+    const { stats } = ctx;
+    const base = `/d2l/le/content/${ORG}/topics/files/download/${topicId}`;
+    const dir = path.join('/');
     try {
-      const infoRes = await fetch(
-        `/d2l/le/content/${ORG}/topics/files/download/${topicId}/CheckFileTopicInfo`,
-        { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } }
-      );
-      if (!infoRes.ok) {
+      const infoRes = await fetchWithRetry(`${base}/CheckFileTopicInfo`, { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+      // D2L answers 404 for links, quizzes and other non-file topics.
+      if (infoRes.status === 404) {
         stats.notFileBacked++;
         return;
       }
-      const text = await infoRes.text();
-      const jsonText = text.startsWith('while(1);') ? text.slice('while(1);'.length) : text;
-      info = JSON.parse(jsonText);
+      if (!infoRes.ok) throw new Error(`CheckFileTopicInfo status ${infoRes.status}`);
+      const parsed = parseD2lJson(await infoRes.text());
+      const info = parsed.Payload || parsed;
+      if (info.IsBroken) {
+        stats.broken++;
+        return;
+      }
+
+      const fileRes = await fetchOk(`${base}/DirectFileTopicDownload`);
+      const disposition = fileRes.headers.get('Content-Disposition') || '';
+      if (!disposition && /^text\/html/i.test(fileRes.headers.get('Content-Type') || '')) {
+        throw new Error('got an HTML page instead of a file');
+      }
+      const blob = await fileRes.blob();
+
+      if (info.IsPackageable) {
+        const { added, shared } = await addPackage(blob, dir, topic, ctx);
+        stats.packaged++;
+        log(`added package: ${dir}/ ${title} (${added} files, ${shared} already present)`);
+      } else {
+        const name = filenameFromDisposition(disposition) || url?.split('/').pop();
+        const filename = sanitize(name ? name.split(/[\\/]/).pop() : '', '') || sanitize(title, topicId);
+        const zipPath = uniquePath(dir, filename, topicId, ctx.usedPaths);
+        ctx.zip.file(zipPath, blob);
+        log(`added: ${zipPath}`);
+      }
+      stats.downloaded++;
     } catch (err) {
       stats.failed++;
-      log(`[myls-dumper] topic ${topicId}: CheckFileTopicInfo failed (${err})`);
-      return;
+      log(`topic ${topicId} (${title}) failed: ${err}`);
     }
-
-    if (!info || typeof info !== 'object') {
-      stats.failed++;
-      log(`[myls-dumper] topic ${topicId}: unexpected CheckFileTopicInfo payload`);
-      return;
-    }
-    if (info.IsBroken) {
-      stats.broken++;
-      return;
-    }
-    if (info.IsPackageable) {
-      stats.packaged++;
-      return;
-    }
-
-    let blob;
-    let disposition;
-    try {
-      const fileRes = await fetch(
-        `/d2l/le/content/${ORG}/topics/files/download/${topicId}/DirectFileTopicDownload`,
-        { credentials: 'same-origin' }
-      );
-      if (!fileRes.ok) throw new Error(`status ${fileRes.status}`);
-      disposition = fileRes.headers.get('Content-Disposition') || '';
-      blob = await fileRes.blob();
-    } catch (err) {
-      stats.failed++;
-      log(`[myls-dumper] topic ${topicId}: DirectFileTopicDownload failed (${err})`);
-      return;
-    }
-
-    const filename = zipEntryName(filenameFromDisposition(disposition), title, topicId);
-    const zipPath = uniquePath(path.join('/'), filename, topicId, usedPaths);
-    zip.file(zipPath, blob);
-
-    stats.downloaded++;
-    log(`[myls-dumper] added to zip: ${zipPath}`);
   }
-
-  async function saveZip(zip) {
-    const blob = await zip.generateAsync({ type: 'blob' });
-    triggerDownload(blob, `myls-dump-${Date.now()}.zip`);
-  }
-
-  let stopped = false;
-  let running = false;
 
   async function run() {
     if (running) return;
     running = true;
-    stopped = false;
+    stopped = sessionExpired = false;
     dumpBtn.disabled = true;
     stopBtn.disabled = false;
     updateProgress(0, 0);
 
-    const stats = {
-      downloaded: 0,
-      failed: 0,
-      notFileBacked: 0,
-      broken: 0,
-      packaged: 0,
-      failedModules: 0,
-      pagedModules: 0,
-    };
-    const zip = new JSZip();
-    const usedPaths = new Set();
+    const stats = { downloaded: 0, failed: 0, notFileBacked: 0, broken: 0, packaged: 0, failedModules: 0, pagedModules: 0 };
+    const ctx = { stats, zip: new JSZip(), usedPaths: new Set(), packageSizes: new Map(), missingAssets: new Set() };
 
     try {
-      const tree = document.getElementById('D2L_LE_Content_TreeBrowser');
-      if (!tree) {
-        log('[myls-dumper] content tree not found on this page');
-        return;
-      }
-
-      const modules = [];
-      collectModules(tree, [], modules);
-      log(`[myls-dumper] found ${modules.length} modules`);
-
-      for (const mod of modules) {
-        if (stopped) break;
-        log(`[myls-dumper] scanning: ${mod.path.join(' > ')}`);
-        mod.topics = await fetchTopics(mod.moduleId, stats);
-        await sleep(300);
-      }
+      let modules = await listModulesFromApi(stats);
+      if (!modules && !stopped) modules = await listModulesFromPage(stats);
       if (stopped) return;
 
-      const deepestFirst = [...modules].sort((a, b) => b.path.length - a.path.length);
+      // A topic linked from several modules goes in the deepest one.
       const claimed = new Set();
-      const toDownload = [];
-
-      for (const mod of deepestFirst) {
-        const owned = mod.topics.filter((t) => !claimed.has(t.topicId));
-        owned.forEach((t) => claimed.add(t.topicId));
-        if (owned.length < mod.topics.length) {
-          log(`[myls-dumper] ${mod.path.join(' > ')}: ${mod.topics.length - owned.length} topics already claimed by a descendant, ${owned.length} to download`);
+      const queue = [];
+      for (const mod of [...modules].sort((a, b) => b.path.length - a.path.length)) {
+        for (const t of mod.topics) {
+          if (claimed.has(t.topicId)) continue;
+          claimed.add(t.topicId);
+          queue.push({ topic: t, path: mod.path });
         }
-        owned.forEach((t) => toDownload.push({ ...t, path: mod.path }));
       }
 
-      log(`[myls-dumper] ${toDownload.length} topics to process`);
-      updateProgress(0, toDownload.length);
-
-      for (let i = 0; i < toDownload.length; i++) {
-        if (stopped) break;
-        const topic = toDownload[i];
-        await downloadTopic(topic.topicId, topic.path, topic.title, stats, zip, usedPaths);
-        updateProgress(i + 1, toDownload.length);
+      log(`${queue.length} topics to process`);
+      updateProgress(0, queue.length);
+      for (let i = 0; i < queue.length && !stopped; i++) {
+        await downloadTopic(queue[i].topic, queue[i].path, ctx);
+        updateProgress(i + 1, queue.length);
         await sleep(300);
       }
     } finally {
       stopBtn.disabled = true;
       log(
-        `[myls-dumper] ${stopped ? 'stopped' : 'done'} — downloaded: ${stats.downloaded}, failed: ${stats.failed}, ` +
-          `not file-backed: ${stats.notFileBacked}, broken: ${stats.broken}, packaged (skipped): ${stats.packaged}`
+        `${stopped ? 'stopped' : 'done'}: downloaded ${stats.downloaded} (${stats.packaged} packaged), failed ${stats.failed}, ` +
+          `not file-backed ${stats.notFileBacked}, broken ${stats.broken}`
       );
-      if (stats.failedModules > 0) {
-        log(`[myls-dumper] ${stats.failedModules} modules could not be listed; re-run to pick them up`);
-      }
-      if (stats.pagedModules > 0) {
-        log(`[myls-dumper] ${stats.pagedModules} modules had a "Load More" pager; their topic lists may be incomplete`);
-      }
+      if (stats.failedModules) log(`${stats.failedModules} modules could not be listed; re-run to pick them up`);
+      if (stats.pagedModules) log(`${stats.pagedModules} modules had a "Load More" pager; their topic lists may be incomplete`);
+      if (sessionExpired) log('session expired; log in again and re-run to get the remaining files');
       try {
-        if (stats.downloaded > 0) {
-          log('[myls-dumper] building zip...');
-          await saveZip(zip);
+        if (stats.downloaded) {
+          log('building zip...');
+          triggerDownload(await ctx.zip.generateAsync({ type: 'blob' }), `myls-dump-${Date.now()}.zip`);
         }
         saveLog();
       } finally {
@@ -336,17 +411,35 @@
   }
 
   function stop() {
-    if (!running) return;
+    if (!running || stopped) return;
     stopped = true;
-    log('[myls-dumper] stopping after current download...');
+    log('stopping after current download...');
   }
 
+  function el(tag, css, parent, props = {}) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.style.cssText = css;
+    parent.appendChild(node);
+    return node;
+  }
+
+  const panel = el(
+    'div',
+    'position:fixed;bottom:20px;right:20px;z-index:99999;display:flex;flex-direction:column;align-items:flex-end;gap:8px;font-family:sans-serif;',
+    document.body
+  );
+  const progressWrap = el('div', 'display:none;width:240px;height:18px;background:#ddd;border-radius:4px;overflow:hidden;position:relative;', panel);
+  const progressFill = el('div', 'height:100%;width:0%;background:#4caf50;transition:width 0.2s;', progressWrap);
+  const progressLabel = el('div', 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11px;color:#000;', progressWrap);
+  const buttons = el('div', 'display:flex;gap:8px;', panel);
+  const button = (label, onclick, disabled = false) => el('button', 'padding:10px 16px;', buttons, { textContent: label, onclick, disabled });
+  const dumpBtn = button('Dump Course Content', run);
+  const stopBtn = button('Stop', stop, true);
+  button('Save Log', saveLog);
+
   function updateProgress(current, total) {
-    if (total === 0) {
-      progressWrap.style.display = 'none';
-      return;
-    }
-    progressWrap.style.display = 'block';
+    progressWrap.style.display = total ? 'block' : 'none';
+    if (!total) return;
     const pct = Math.round((current / total) * 100);
     progressFill.style.width = `${pct}%`;
     progressLabel.textContent = `${current} / ${total} (${pct}%)`;
@@ -355,49 +448,4 @@
   window.dumpMyLS = run;
   window.stopMyLSDump = stop;
   window.saveMyLSDumpLog = saveLog;
-
-  const panel = document.createElement('div');
-  panel.style.cssText =
-    'position:fixed;bottom:20px;right:20px;z-index:99999;display:flex;flex-direction:column;' +
-    'align-items:flex-end;gap:8px;font-family:sans-serif;';
-  document.body.appendChild(panel);
-
-  const progressWrap = document.createElement('div');
-  progressWrap.style.cssText =
-    'display:none;width:240px;height:18px;background:#ddd;border-radius:4px;overflow:hidden;' +
-    'position:relative;';
-  panel.appendChild(progressWrap);
-
-  const progressFill = document.createElement('div');
-  progressFill.style.cssText = 'height:100%;width:0%;background:#4caf50;transition:width 0.2s;';
-  progressWrap.appendChild(progressFill);
-
-  const progressLabel = document.createElement('div');
-  progressLabel.style.cssText =
-    'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;' +
-    'font-size:11px;color:#000;';
-  progressWrap.appendChild(progressLabel);
-
-  const buttonRow = document.createElement('div');
-  buttonRow.style.cssText = 'display:flex;gap:8px;';
-  panel.appendChild(buttonRow);
-
-  const dumpBtn = document.createElement('button');
-  dumpBtn.textContent = 'Dump Course Content';
-  dumpBtn.style.cssText = 'padding:10px 16px;';
-  dumpBtn.onclick = run;
-  buttonRow.appendChild(dumpBtn);
-
-  const stopBtn = document.createElement('button');
-  stopBtn.textContent = 'Stop';
-  stopBtn.disabled = true;
-  stopBtn.style.cssText = 'padding:10px 16px;';
-  stopBtn.onclick = stop;
-  buttonRow.appendChild(stopBtn);
-
-  const saveLogBtn = document.createElement('button');
-  saveLogBtn.textContent = 'Save Log';
-  saveLogBtn.style.cssText = 'padding:10px 16px;';
-  saveLogBtn.onclick = saveLog;
-  buttonRow.appendChild(saveLogBtn);
 })();
